@@ -18,8 +18,12 @@ use oxc::transformer::{
     Module, RewriteExtensionsMode, TransformOptions, Transformer, TypeScriptOptions,
 };
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -1033,10 +1037,59 @@ fn validate_worker_inputs(
 
 // A file can grow after metadata preflight. Never hand an unbounded read to the parser.
 fn read_bounded_input(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let file = fs::File::open(path)?;
+    read_bounded_file(fs::File::open(path)?, limit)
+}
+
+fn read_bounded_file(file: fs::File, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut content = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut content)?;
     Ok((content.len() <= limit).then_some(content))
+}
+
+fn open_worker_root(root: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+}
+
+fn open_worker_source(root: &fs::File, path: &str) -> io::Result<fs::File> {
+    if !normalized_input_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid source path",
+        ));
+    }
+    let mut parent: Option<fs::File> = None;
+    let mut components = Path::new(path).components().peekable();
+    while let Some(Component::Normal(part)) = components.next() {
+        let name = CString::new(part.as_bytes()).expect("normalized path has no NUL");
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if components.peek().is_some() {
+                libc::O_DIRECTORY
+            } else {
+                libc::O_NONBLOCK
+            };
+        let dir_fd = parent.as_ref().map_or(root.as_raw_fd(), AsRawFd::as_raw_fd);
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        if components.peek().is_none() {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "source is not a regular file",
+                ));
+            }
+            return Ok(file);
+        }
+        parent = Some(file);
+    }
+    unreachable!("normalized source path has at least one component")
 }
 
 fn preflight_source_sizes(entries: &[Entry], root: &Path) -> Result<bool, Vec<String>> {
@@ -1137,6 +1190,11 @@ fn worker_request_with_size(
     {
         return Err(WorkerError::UnsupportedConfig);
     }
+    let input_dir = open_worker_root(input_root).map_err(|e| {
+        vec![format!(
+            "error: cannot open worker input root {input_root:?}: {e}"
+        )]
+    })?;
     let transform_options = build_transform_options(&options);
     let next = AtomicUsize::new(0);
     let buffered = AtomicUsize::new(0);
@@ -1150,6 +1208,7 @@ fn worker_request_with_size(
                 let options = &options;
                 let transform_options = &transform_options;
                 let input_root = input_root;
+                let input_dir = &input_dir;
                 let buffered = &buffered;
                 let too_large = &too_large;
                 let source_grew = &source_grew;
@@ -1170,7 +1229,7 @@ fn worker_request_with_size(
                         let Some(entry) = entries.get(i) else {
                             return results;
                         };
-                        let result = worker_inline_entry(&mut worker, entry, buffered);
+                        let result = worker_inline_entry(&mut worker, entry, buffered, input_dir);
                         if matches!(result, Err(WorkerError::OutputTooLarge)) {
                             too_large.store(true, Ordering::Relaxed);
                             return results;
@@ -1222,10 +1281,15 @@ fn worker_inline_entry(
     worker: &mut Worker<'_>,
     entry: &Entry,
     buffered: &AtomicUsize,
+    input_dir: &fs::File,
 ) -> Result<Vec<(String, Vec<u8>)>, WorkerError> {
-    let bytes = read_bounded_input(&input_path(worker.input_root, &entry.src), MAX_SOURCE_BYTES)
-        .map_err(|e| vec![format!("error: cannot read {}: {e}", entry.src)])?
-        .ok_or(WorkerError::UnsupportedConfig)?;
+    let bytes = read_bounded_file(
+        open_worker_source(input_dir, &entry.src)
+            .map_err(|e| vec![format!("error: cannot read {}: {e}", entry.src)])?,
+        MAX_SOURCE_BYTES,
+    )
+    .map_err(|e| vec![format!("error: cannot read {}: {e}", entry.src)])?
+    .ok_or(WorkerError::UnsupportedConfig)?;
     let content = String::from_utf8(bytes)
         .map_err(|e| vec![format!("error: cannot read {}: {e}", entry.src)])?;
     let outputs = worker.transpile_entry_with_content(entry, &content)?;
@@ -1979,7 +2043,12 @@ mod tests {
             allocator: Allocator::default(),
         };
         assert_eq!(
-            worker_inline_entry(&mut worker, &entries[0], &AtomicUsize::new(0)),
+            worker_inline_entry(
+                &mut worker,
+                &entries[0],
+                &AtomicUsize::new(0),
+                &open_worker_root(&dir.0).unwrap(),
+            ),
             Err(WorkerError::UnsupportedConfig)
         );
 
@@ -2187,6 +2256,57 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn worker_source_cannot_escape_after_validation() {
+        use std::os::unix::fs::symlink;
+
+        let dir = worker_test_dir("source_swap");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(dir.0.join("outside")).unwrap();
+        fs::write(root.join("a.ts"), "export const inside = 1;\n").unwrap();
+        fs::create_dir(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/b.ts"), "export const inside = 2;\n").unwrap();
+        fs::write(dir.0.join("outside/a.ts"), "export const secret = 1;\n").unwrap();
+        fs::write(dir.0.join("outside/b.ts"), "export const secret = 2;\n").unwrap();
+        let entries = [
+            Entry {
+                src: "a.ts".into(),
+                js_out: Some("out/a.js".into()),
+                dts_out: None,
+            },
+            Entry {
+                src: "pkg/b.ts".into(),
+                js_out: Some("out/b.js".into()),
+                dts_out: None,
+            },
+        ];
+        let inputs = HashSet::from(["a.ts".to_string(), "pkg/b.ts".to_string()]);
+        assert!(!validate_worker_inputs(&inputs, None, &entries, &root).unwrap());
+        let input_dir = open_worker_root(&root).unwrap();
+
+        fs::rename(root.join("a.ts"), root.join("old-a.ts")).unwrap();
+        symlink("../outside/a.ts", root.join("a.ts")).unwrap();
+        fs::rename(root.join("pkg"), root.join("old-pkg")).unwrap();
+        symlink("../outside", root.join("pkg")).unwrap();
+
+        let options = js_options();
+        let transforms = build_transform_options(&options);
+        let mut worker = Worker {
+            options: &options,
+            transform_options: &transforms,
+            input_root: Some(&root),
+            allocator: Allocator::default(),
+        };
+        for entry in &entries {
+            assert!(matches!(
+                worker_inline_entry(&mut worker, entry, &AtomicUsize::new(0), &input_dir),
+                Err(WorkerError::Failure(_))
+            ));
+        }
+    }
+
+    #[test]
     fn inline_budget_is_shared_across_threads_and_checked_before_rendering() {
         for map in [
             None,
@@ -2235,7 +2355,12 @@ mod tests {
             dts_out: None,
         };
         assert_eq!(
-            worker_inline_entry(&mut worker, &entry, &buffered),
+            worker_inline_entry(
+                &mut worker,
+                &entry,
+                &buffered,
+                &open_worker_root(&dir.0).unwrap()
+            ),
             Err(WorkerError::OutputTooLarge)
         );
         assert_eq!(buffered.load(Ordering::Relaxed), MAX_INLINE_BYTES - 10);
