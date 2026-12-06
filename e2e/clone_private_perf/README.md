@@ -18,6 +18,12 @@ into a new temporary session, source-builds one optimized OXC binary there,
 and overrides the prebuilt-tool repository with that same binary for both
 arms. Neither the checkout nor an existing Bazel output base is written to.
 
+The older `clone-inline-oxc-bazel-v15-20261203` binary rejects this fixture's
+declared multi-file request with `Unsafe clone-private inline multi-file request`
+in Bazel's `putRequest`, before OXC receives it. Do not bypass that check or
+count a fallback as a worker run. Use a patched Bazel with verified OXC
+inline-multi routing; the runner fails explicitly if this rejection recurs.
+
 The fixture generates 64 independent `.ts` files (64 each of JS, JS source
 maps, declarations, and declaration maps: 256 outputs per build, the worker's
 maximum). Each arm has its own fresh output base: stock uses one-shot

@@ -141,6 +141,9 @@ build() {
   bazel_flags "$arm"
   if ! (cd "$fixture" && /usr/bin/time -p "$bazel" --ignore_all_rc_files --output_base="$(base "$arm")" \
     build "$target" "${flags[@]}" --profile="$profile" >"$log" 2>&1); then
+    if [[ $arm == worker ]] && grep -Fq 'Unsafe clone-private inline multi-file request' "$log"; then
+      die "Patched Bazel rejected the declared OXC multi-file request before delivery to the worker; use a Bazel binary with verified OXC inline-multi routing (no fallback): $log"
+    fi
     die "Build failed: $log"
   fi
   [[ -s $profile ]] || die "Missing profile: $profile"
