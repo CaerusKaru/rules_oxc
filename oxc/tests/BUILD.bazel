@@ -1664,6 +1664,42 @@ diff_test(
     tags = ["manual"],
 )
 
+# 65 TS sources emit 260 outputs. The worker must keep each source's four
+# outputs together while splitting into 256- and 4-output actions.
+genrule(
+    name = "clone_private_partition_srcs",
+    outs = ["bulk_{}.ts".format(i) for i in range(65)],
+    cmd = "for i in $$(seq 0 64); do printf 'export type Item = { value: number }; export const item: Item = { value: %s };\\n' \"$$i\" > \"$(@D)/bulk_$${i}.ts\"; done",
+)
+
+oxc_transpiler(
+    name = "transpile_clone_private_partition",
+    srcs = [":clone_private_partition_srcs"],
+    declaration_maps = True,
+    emit_dts = True,
+    experimental_darwin_clone_private_inline_multi = True,
+    out_dir = "clonepartition",
+    root_dir = ".",
+    source_maps = True,
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "clone_private_partition_types",
+    srcs = [":transpile_clone_private_partition"],
+    output_group = "types",
+    tags = ["manual"],
+)
+
+build_test(
+    name = "clone_private_partition_test",
+    tags = ["manual"],
+    targets = [
+        ":transpile_clone_private_partition",
+        ":clone_private_partition_types",
+    ],
+)
+
 oxc_transpiler(
     name = "transpile_negative_cpus",
     srcs = ["src/main.ts"],

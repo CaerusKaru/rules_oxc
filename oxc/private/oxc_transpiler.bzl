@@ -28,6 +28,7 @@ _PLAIN_JS_EXTS = (".js", ".jsx", ".mjs", ".cjs")
 # count, plus one (2 at 3 files, 3 at 10, 4 at 100). Capped at 4: measured
 # parallel efficiency drops below 70% beyond that, wasting reserved cpus.
 _MAX_DEFAULT_CPUS = 4
+_MAX_PRIVATE_INLINE_OUTPUTS = 256
 
 def _default_cpus(src_count):
     if src_count < 3:
@@ -254,7 +255,7 @@ def _run_transpile(ctx, srcs, js_outs, dts_outs, map_outs, dts_map_outs, cpus):
         arguments = arguments,
         mnemonic = "OxcTranspile",
         executable = ctx.executable._private_tool if ctx.attr.experimental_darwin_clone_private_inline_multi else ctx.executable._tool,
-        outputs = js_outs + [out for out in dts_outs if out] + map_outs + dts_map_outs,
+        outputs = js_outs + [out for out in dts_outs if out] + [out for out in map_outs if out] + [out for out in dts_map_outs if out],
         execution_requirements = execution_requirements,
         **run_options
     )
@@ -305,6 +306,8 @@ def _oxc_transpiler_impl(ctx):
     transpile_srcs = []
     transpile_js_outs = []  # aligned with transpile_srcs
     transpile_dts_outs = []  # aligned with transpile_srcs
+    transpile_map_outs = []  # aligned with transpile_srcs
+    transpile_dts_map_outs = []  # aligned with transpile_srcs
     map_outs = []
     dts_map_outs = []
 
@@ -350,10 +353,14 @@ def _oxc_transpiler_impl(ctx):
             if ctx.attr.source_maps:
                 map_out = ctx.actions.declare_file(out_path + ".map")
                 map_outs.append(map_out)
+                transpile_map_outs.append(map_out)
+            else:
+                transpile_map_outs.append(None)
 
         if ctx.attr.emit_dts:
             if is_plain_js:
                 transpile_dts_outs.append(None)
+                transpile_dts_map_outs.append(None)
             else:
                 out_path = src_path[:ext_idx] + _DTS_EXT_MAP.get(src_ext, ".d.ts")
                 out_path = _out_path(out_path, declaration_dir, root_dir)
@@ -361,13 +368,66 @@ def _oxc_transpiler_impl(ctx):
                 dts_outs.append(out)
                 transpile_dts_outs.append(out)
                 if ctx.attr.declaration_maps:
-                    dts_map_outs.append(ctx.actions.declare_file(out_path + ".map"))
+                    dts_map_out = ctx.actions.declare_file(out_path + ".map")
+                    dts_map_outs.append(dts_map_out)
+                    transpile_dts_map_outs.append(dts_map_out)
+                else:
+                    transpile_dts_map_outs.append(None)
 
     if transpile_srcs:
-        if ctx.attr.experimental_darwin_clone_private_inline_multi and len(js_outs) + len(dts_outs) + len(map_outs) + len(dts_map_outs) > 256:
-            fail("experimental_darwin_clone_private_inline_multi supports at most 256 transpiler outputs per action.")
         cpus = ctx.attr.cpus or _default_cpus(len(transpile_srcs))
-        _run_transpile(ctx, transpile_srcs, transpile_js_outs, transpile_dts_outs, map_outs, dts_map_outs, min(cpus, len(transpile_srcs)))
+        if ctx.attr.experimental_darwin_clone_private_inline_multi:
+            # Check the complete output set before registering any transpile actions.
+            seen_outputs = {}
+            for out in js_outs + dts_outs + map_outs + dts_map_outs:
+                if out.path in seen_outputs:
+                    fail("Overlapping transpiler output: {}".format(out.path))
+                seen_outputs[out.path] = True
+
+            start = 0
+            output_count = 0
+            delivered_outputs = {}
+            for i in range(len(transpile_srcs)):
+                source_outputs = (
+                    transpile_js_outs[i] if ctx.attr.emit_js else None,
+                    transpile_dts_outs[i] if ctx.attr.emit_dts else None,
+                    transpile_map_outs[i] if ctx.attr.emit_js else None,
+                    transpile_dts_map_outs[i] if ctx.attr.emit_dts else None,
+                )
+                source_count = len([out for out in source_outputs if out])
+                if source_count == 0 or source_count > _MAX_PRIVATE_INLINE_OUTPUTS:
+                    fail("Source {} has an invalid number of transpiler outputs: {}".format(transpile_srcs[i].path, source_count))
+                for out in source_outputs:
+                    if out:
+                        if out.path not in seen_outputs or out.path in delivered_outputs:
+                            fail("Invalid transpiler output partition: {}".format(out.path))
+                        delivered_outputs[out.path] = True
+                if output_count + source_count > _MAX_PRIVATE_INLINE_OUTPUTS:
+                    _run_transpile(
+                        ctx,
+                        transpile_srcs[start:i],
+                        transpile_js_outs[start:i] if ctx.attr.emit_js else [],
+                        transpile_dts_outs[start:i] if ctx.attr.emit_dts else [],
+                        transpile_map_outs[start:i] if ctx.attr.emit_js else [],
+                        transpile_dts_map_outs[start:i] if ctx.attr.emit_dts else [],
+                        min(cpus, i - start),
+                    )
+                    start = i
+                    output_count = 0
+                output_count += source_count
+            if len(delivered_outputs) != len(seen_outputs):
+                fail("Transpiler output partition does not cover every declared output.")
+            _run_transpile(
+                ctx,
+                transpile_srcs[start:],
+                transpile_js_outs[start:] if ctx.attr.emit_js else [],
+                transpile_dts_outs[start:] if ctx.attr.emit_dts else [],
+                transpile_map_outs[start:] if ctx.attr.emit_js else [],
+                transpile_dts_map_outs[start:] if ctx.attr.emit_dts else [],
+                min(cpus, len(transpile_srcs) - start),
+            )
+        else:
+            _run_transpile(ctx, transpile_srcs, transpile_js_outs, transpile_dts_outs, map_outs, dts_map_outs, min(cpus, len(transpile_srcs)))
 
     # Mirror the ts_project provider shape: source maps count as sources and
     # declaration maps as types, DefaultInfo falls back to types when no JS is
@@ -451,7 +511,7 @@ _oxc_transpiler_rule = rule(
                   "outputs. Requires a Bazel build with verified OXC clone-private " +
                   "startup/response routing and " +
                   "--experimental_darwin_sandbox_clone_private_workers. At most " +
-                  "256 transpiler outputs per action; CPU selection is unchanged.",
+                  "256 transpiler outputs per action, partitioned by source; CPU selection is unchanged.",
         ),
         "emit_js": attr.bool(
             default = True,
@@ -721,7 +781,8 @@ def oxc_transpiler(
             one per decimal digit of the file count, plus one (2 at 3 files, 3 at 10),
             at most 4.
         experimental_darwin_clone_private_inline_multi: opt into the confined
-            OXC proto worker with inline multi-file outputs (at most 256). Requires
+            OXC proto worker with inline multi-file outputs (at most 256 per action,
+            partitioned by source). Requires
             verified OXC routing in Bazel and its default-off clone-private worker
             flag. CPU selection is identical to the one-shot action.
         emit_js: emit JavaScript outputs.
