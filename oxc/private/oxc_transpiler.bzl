@@ -228,6 +228,7 @@ def _run_transpile(ctx, srcs, js_outs, dts_outs, map_outs, dts_map_outs, cpus):
     if ctx.attr.experimental_darwin_clone_private_inline_multi:
         # Only the final @flagfile is sent in WorkRequest; Bazel adds
         # --persistent_worker to the executable's startup arguments.
+        args.add("--")
         args.add_all(manifest_entries)
         args.use_param_file("@%s", use_always = True)
         args.set_param_file_format("multiline")

@@ -140,6 +140,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Cli, Vec<String>
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" => {
+                cli.positional.extend(args);
+                break;
+            }
             "--emit-js" => cli.options.emit_js = true,
             "--emit-dts" => cli.options.emit_dts = true,
             "--source-maps" => cli.options.source_maps = true,
@@ -965,6 +969,11 @@ fn validate_worker_inputs(
             current.push(part);
             let metadata = fs::symlink_metadata(&current)
                 .map_err(|e| vec![format!("error: cannot inspect worker input {path:?}: {e}")])?;
+            if current != full_path && metadata.file_type().is_symlink() {
+                return Err(vec![format!(
+                    "error: worker input has a symlinked parent {path:?}"
+                )]);
+            }
             through_symlink |= metadata.file_type().is_symlink();
             if through_symlink {
                 let resolved = fs::canonicalize(&current).map_err(|e| {
@@ -2086,6 +2095,9 @@ mod tests {
         symlink("../outside-manifest.txt", root.join("escape-manifest.txt")).unwrap();
         symlink("..", root.join("outside-dir")).unwrap();
         symlink("missing.ts", root.join("dangling.ts")).unwrap();
+        fs::create_dir(root.join("actual-dir")).unwrap();
+        fs::write(root.join("actual-dir/a.ts"), "export const hidden = 1;\n").unwrap();
+        symlink("actual-dir", root.join("alias-dir")).unwrap();
         fs::write(
             root.join("bad-manifest.txt"),
             "../outside.ts\nresults/a.js\n",
@@ -2123,6 +2135,11 @@ mod tests {
                 91,
                 &["--emit-js", "--manifest", "@escape-manifest.txt"],
                 &["escape-manifest.txt", "a.ts"],
+            ),
+            (
+                92,
+                &["--emit-js", "alias-dir/a.ts", "results/a.js"],
+                &["alias-dir/a.ts"],
             ),
         ];
         let mut input = Vec::new();
@@ -2406,6 +2423,29 @@ mod tests {
     }
 
     #[test]
+    fn worker_accepts_dash_prefixed_source_after_argument_separator() {
+        let dir = worker_test_dir("dash_source");
+        fs::write(
+            dir.0.join("--example.ts"),
+            "export const value: number = 7;\n",
+        )
+        .unwrap();
+        let arguments = ["--emit-js", "--", "--example.ts", "out/example.js"];
+        let mut output = Vec::new();
+        serve_worker(
+            &mut framed(&request(1, &arguments, &["--example.ts"])).as_slice(),
+            &mut output,
+            &dir.0,
+        )
+        .unwrap();
+        let replies = responses(&output);
+        let files = inline_files(&replies[0]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "out/example.js");
+        assert!(String::from_utf8_lossy(&files[0].1).contains("value = 7"));
+    }
+
+    #[test]
     fn worker_requires_declared_regular_manifest_and_source_inputs() {
         let dir = worker_test_dir("worker_inputs");
         let src = write_file(&dir.0, "a.ts", "export const x: number = 1;\n");
@@ -2480,10 +2520,8 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect();
-            assert_eq!(
-                fields(&worker_args(args, &[linked_parent]).unwrap()).len(),
-                1
-            );
+            let error = worker_failure(args, &[linked_parent]);
+            assert!(error[0].contains("symlinked parent"), "{error:?}");
 
             symlink("manifest.txt", dir.0.join("alias-manifest.txt")).unwrap();
             let linked_manifest = dir.0.join("alias-manifest.txt");
