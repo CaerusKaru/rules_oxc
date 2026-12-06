@@ -108,14 +108,31 @@ fn required_flag_value(
 }
 
 fn run(args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
+    let args = expand_one_shot_flagfile(args)?;
     let Cli {
         options,
         cpus,
         manifest_path,
         positional,
-    } = parse_args(args)?;
+    } = parse_args(args.into_iter())?;
     let entries = load_entries(&options, manifest_path, positional, None, None)?;
     transpile_and_write_entries(&options, cpus, &entries)
+}
+
+fn expand_one_shot_flagfile(
+    args: impl Iterator<Item = String>,
+) -> Result<Vec<String>, Vec<String>> {
+    let args: Vec<String> = args.collect();
+    if args.len() != 1 || !args[0].starts_with('@') {
+        return Ok(args);
+    }
+    let path = &args[0][1..];
+    let bytes = read_bounded_input(Path::new(path), MAX_MANIFEST_BYTES)
+        .map_err(|e| vec![format!("error: cannot read flagfile {path}: {e}")])?
+        .ok_or_else(|| vec![format!("error: flagfile {path} exceeds 4 MiB")])?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| vec![format!("error: cannot read flagfile {path}: {e}")])?;
+    Ok(content.lines().map(str::to_string).collect())
 }
 
 const SUPPORTED_TARGETS: [&str; 14] = [
@@ -3666,6 +3683,27 @@ export class C {
     fn run_rejects_unknown_flag() {
         let err = run(args(&["--emit-js", "--sourcemap", "a.ts", "a.js"])).unwrap_err();
         assert_eq!(err, vec!["error: unknown flag \"--sourcemap\"".to_string()]);
+    }
+
+    #[test]
+    fn run_expands_one_shot_flagfile() {
+        let dir = worker_test_dir("one_shot_flagfile");
+        let src = write_file(&dir.0, "a.ts", "export const value: number = 7;\n");
+        let out = dir.0.join("out/a.js");
+        let flags = dir.0.join("flags.params");
+        fs::write(
+            &flags,
+            format!(
+                "--emit-js\n--source-maps\n--\n{}\n{}\n",
+                src.display(),
+                out.display()
+            ),
+        )
+        .unwrap();
+
+        run(std::iter::once(format!("@{}", flags.display()))).unwrap();
+        assert!(fs::read_to_string(&out).unwrap().contains("value = 7"));
+        assert!(out.with_extension("js.map").exists());
     }
 
     #[test]
