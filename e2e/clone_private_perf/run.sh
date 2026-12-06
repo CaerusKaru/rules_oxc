@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() { printf 'Usage: bash %s /absolute/path/to/patched-bazel\n' "$0" >&2; exit 2; }
-[[ $# == 1 && $1 == /* && -x $1 ]] || usage
+usage() { printf 'Usage: bash %s /absolute/path/to/patched-bazel [--short]\n' "$0" >&2; exit 2; }
+[[ $# -ge 1 && $# -le 2 && $1 == /* && -x $1 ]] || usage
+[[ $# == 1 || $2 == --short ]] || usage
+pairs=9
+[[ $# == 1 ]] || pairs=3
 [[ $(uname -sm) == 'Darwin arm64' ]] || { echo 'Requires macOS arm64.' >&2; exit 1; }
 command -v jq >/dev/null || { echo 'Requires jq for Bazel profile verification.' >&2; exit 1; }
 
@@ -32,6 +35,8 @@ cp "$origin/MODULE.bazel" "$rules/"
 cp -R "$origin/oxc" "$rules/"
 cp "$origin/transpiler/BUILD.bazel" "$origin/transpiler/MODULE.bazel" "$origin/transpiler/MODULE.bazel.lock" \
   "$origin/transpiler/Cargo.toml" "$origin/transpiler/Cargo.lock" "$origin/transpiler/transpiler.rs" "$builder/"
+source_sha=$(shasum -a 256 "$builder/transpiler.rs" | cut -d ' ' -f 1)
+printf '%s  %s\n' "$source_sha" "$builder/transpiler.rs" >"$results/transpiler-source.sha256"
 cp "$origin/tools/transpiler-override/REPO.bazel" "$stage/"
 cp "$origin/tools/transpiler-override/file/BUILD.bazel" "$stage/file/"
 
@@ -51,6 +56,7 @@ fi
 cp "$session/links/build/bazel-bin/transpiler" "$stage/file/transpiler"
 chmod u+x "$stage/file/transpiler"
 shasum -a 256 "$stage/file/transpiler" >"$results/transpiler.sha256"
+binary_sha=$(cut -d ' ' -f 1 "$results/transpiler.sha256")
 check_bazel
 (cd "$fixture" && "$bazel" --version >"$results/bazel-version.txt") || die 'Patched Bazel is not runnable.'
 
@@ -163,7 +169,7 @@ done
 diff -qr "$results/stock-baseline-outputs" "$results/worker-baseline-outputs" >/dev/null || die 'Baseline outputs differ.'
 
 source_file="$fixture/src/00.ts"
-for round in 1 2 3; do
+for ((round=1; round<=pairs; round++)); do
   printf '\nexport type Edit%s = { readonly marker: "edit-%s" };\nexport const edit%s = "edit-%s";\n' \
     "$round" "$round" "$round" "$round" >>"$source_file"
   for arm in stock worker; do analyze "$arm" "edit$round"; done
@@ -180,8 +186,27 @@ for round in 1 2 3; do
   printf 'Pair %s passed: warm, one compiler action per arm, identical bytes.\n' "$round"
 done
 check_bazel
-stock_median=$(awk -F '\t' '$1 ~ /^edit[123]$/ && $2 == "stock" { print $3 }' "$results/times.tsv" | sort -n | sed -n '2p')
-worker_median=$(awk -F '\t' '$1 ~ /^edit[123]$/ && $2 == "worker" { print $3 }' "$results/times.tsv" | sort -n | sed -n '2p')
-printf 'Three-pair edited-source median: stock %ss, worker %ss (stock/worker %.2fx).\n' \
-  "$stock_median" "$worker_median" "$(awk -v s="$stock_median" -v w="$worker_median" 'BEGIN { print s / w }')"
-printf 'Cold analysis/startup and whole-Bazel baseline/edited times: %s\n' "$results"
+[[ $(shasum -a 256 "$builder/transpiler.rs" | cut -d ' ' -f 1) == "$source_sha" ]] || die 'Copied transpiler source changed during benchmark.'
+[[ $(shasum -a 256 "$stage/file/transpiler" | cut -d ' ' -f 1) == "$binary_sha" ]] || die 'Staged transpiler binary changed during benchmark.'
+
+median() {
+  awk -F '\t' -v arm="$1" '$1 ~ /^edit[0-9]+$/ && $2 == arm { print $3 }' "$results/times.tsv" |
+    sort -n | awk -v expected="$pairs" '{ values[NR] = $1 } END { if (NR != expected) exit 1; print values[(NR + 1) / 2] }'
+}
+total() {
+  awk -F '\t' -v arm="$1" -v expected="$((pairs + 1))" \
+    'NR > 1 && $2 == arm { sum += $3; count++ } END { if (count != expected) exit 1; printf "%.2f", sum }' "$results/times.tsv"
+}
+stock_median=$(median stock) || die 'Missing stock edited measurements.'
+worker_median=$(median worker) || die 'Missing worker edited measurements.'
+stock_total=$(total stock) || die 'Missing stock prime or edited measurements.'
+worker_total=$(total worker) || die 'Missing worker prime or edited measurements.'
+{
+  printf 'Prime + %d edited pairs (whole Bazel): stock %ss, worker %ss.\n' "$pairs" "$stock_total" "$worker_total"
+  printf '%d-pair edited-source median: stock %ss, worker %ss (stock/worker %.2fx).\n' \
+    "$pairs" "$stock_median" "$worker_median" "$(awk -v s="$stock_median" -v w="$worker_median" 'BEGIN { print s / w }')"
+  printf 'Correctness: baseline and %d edited pairs byte-identical across arms; all 256 outputs present and edited source outputs changed each pair.\n' "$pairs"
+  printf 'One-action checks: %d builds per arm passed aquery, profile, real strategy process and no-cache checks.\n' "$((pairs + 1))"
+  printf 'Bazel SHA256: %s\nSource SHA256: %s\nTranspiler binary SHA256: %s\n' "$bazel_sha" "$source_sha" "$binary_sha"
+  printf 'Cold analysis/startup, whole-Bazel timings, profiles and output snapshots: %s\n' "$results"
+} | tee "$results/summary.txt"
