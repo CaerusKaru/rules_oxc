@@ -23,7 +23,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -1053,6 +1053,19 @@ fn open_worker_root(root: &Path) -> io::Result<fs::File> {
         .open(root)
 }
 
+fn check_worker_root(root: &Path, pinned: &fs::File) -> Result<(), Vec<String>> {
+    let original = fs::symlink_metadata(root);
+    let opened = pinned.metadata();
+    if !matches!((original, opened), (Ok(path), Ok(fd))
+        if path.is_dir() && path.dev() == fd.dev() && path.ino() == fd.ino())
+    {
+        return Err(vec![format!(
+            "error: worker input root changed during request {root:?}"
+        )]);
+    }
+    Ok(())
+}
+
 fn open_worker_source(root: &fs::File, path: &str) -> io::Result<fs::File> {
     if !normalized_input_path(path) {
         return Err(io::Error::new(
@@ -1092,11 +1105,40 @@ fn open_worker_source(root: &fs::File, path: &str) -> io::Result<fs::File> {
     unreachable!("normalized source path has at least one component")
 }
 
-fn preflight_source_sizes(entries: &[Entry], root: &Path) -> Result<bool, Vec<String>> {
+fn open_worker_manifest(
+    root: &Path,
+    pinned: &fs::File,
+    path: &str,
+    linked: bool,
+) -> io::Result<fs::File> {
+    if !linked {
+        return open_worker_source(pinned, path);
+    }
+    // Leaf symlinks receive a clone-private fallback, but their contents must still be
+    // validated. Resolve their target only to obtain a relative name; open it via the
+    // pinned root with nofollow on every component.
+    let physical_root = fs::canonicalize(root)?;
+    let target = fs::canonicalize(root.join(path))?;
+    let relative = target.strip_prefix(physical_root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "manifest escapes private root",
+        )
+    })?;
+    open_worker_source(
+        pinned,
+        relative.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid manifest target path")
+        })?,
+    )
+}
+
+fn preflight_source_sizes(entries: &[Entry], root: &fs::File) -> Result<bool, Vec<String>> {
     let mut total = 0u64;
     let mut oversized = false;
     for entry in entries {
-        let size = fs::metadata(root.join(&entry.src))
+        let size = open_worker_source(root, &entry.src)
+            .and_then(|file| file.metadata())
             .map_err(|e| {
                 vec![format!(
                     "error: cannot inspect worker input {:?}: {e}",
@@ -1134,147 +1176,161 @@ fn worker_request_with_size(
         manifest_path,
         positional,
     } = parse_args(arguments.into_iter())?;
-    let linked_manifest = if let Some(path) = manifest_path.as_deref() {
-        validate_worker_inputs(&request.inputs, Some(path), &[], input_root)?
-    } else {
-        false
-    };
-    let mut large_manifest = false;
-    let manifest_content = if let Some(path) = manifest_path.as_deref() {
-        let file = input_root.join(path);
-        let size = fs::metadata(&file)
-            .map_err(|e| vec![format!("error: cannot inspect manifest {path}: {e}")])?
-            .len();
-        if size > MAX_MANIFEST_BYTES as u64 {
-            return Err(WorkerError::Failure(vec![format!(
-                "error: manifest {path} exceeds 4 MiB validation limit"
-            )]));
-        }
-        let bytes = read_bounded_input(&file, MAX_MANIFEST_BYTES)
-            .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?
-            .ok_or_else(|| {
-                WorkerError::Failure(vec![format!(
-                    "error: manifest {path} exceeds 4 MiB validation limit"
-                )])
-            })?;
-        large_manifest = bytes.len() > MAX_WARM_MANIFEST_BYTES;
-        Some(
-            String::from_utf8(bytes)
-                .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?,
-        )
-    } else {
-        None
-    };
-    let entries = load_entries(
-        &options,
-        manifest_path,
-        positional,
-        Some(input_root),
-        manifest_content,
-    )?;
-    let linked_source = validate_worker_inputs(&request.inputs, None, &entries, input_root)?;
-    validate_worker_outputs(&options, &entries)?;
-    if let Some(entry) = entries.iter().find(|entry| is_declaration_file(&entry.src)) {
-        return Err(WorkerError::Failure(vec![format!(
-            "error: declaration file \"{}\" produces no outputs and cannot be a transpile entry",
-            entry.src
-        )]));
-    }
-    let large_sources = preflight_source_sizes(&entries, input_root)?;
-    if linked_manifest
-        || linked_source
-        || cpus > MAX_WORKER_CPUS
-        || frame_size > MAX_WARM_REQUEST_BYTES
-        || large_manifest
-        || large_sources
-    {
-        return Err(WorkerError::UnsupportedConfig);
-    }
     let input_dir = open_worker_root(input_root).map_err(|e| {
         vec![format!(
             "error: cannot open worker input root {input_root:?}: {e}"
         )]
     })?;
-    let transform_options = build_transform_options(&options);
-    let next = AtomicUsize::new(0);
-    let buffered = AtomicUsize::new(0);
-    let too_large = AtomicBool::new(false);
-    let source_grew = AtomicBool::new(false);
-    let results: Vec<_> = thread::scope(|scope| {
-        let threads: Vec<_> = (0..cpus.min(entries.len()))
-            .map(|_| {
-                let next = &next;
-                let entries = &entries;
-                let options = &options;
-                let transform_options = &transform_options;
-                let input_root = input_root;
-                let input_dir = &input_dir;
-                let buffered = &buffered;
-                let too_large = &too_large;
-                let source_grew = &source_grew;
-                scope.spawn(move || {
-                    let mut worker = Worker {
-                        options,
-                        transform_options,
-                        input_root: Some(input_root),
-                        allocator: Allocator::default(),
-                    };
-                    let mut results = Vec::new();
-                    loop {
-                        if too_large.load(Ordering::Relaxed) || source_grew.load(Ordering::Relaxed)
-                        {
-                            return results;
-                        }
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(entry) = entries.get(i) else {
-                            return results;
-                        };
-                        let result = worker_inline_entry(&mut worker, entry, buffered, input_dir);
-                        if matches!(result, Err(WorkerError::OutputTooLarge)) {
-                            too_large.store(true, Ordering::Relaxed);
-                            return results;
-                        }
-                        if matches!(result, Err(WorkerError::UnsupportedConfig)) {
-                            source_grew.store(true, Ordering::Relaxed);
-                            return results;
-                        }
-                        results.push((i, result));
-                    }
-                })
-            })
-            .collect();
-        threads
-            .into_iter()
-            .flat_map(|thread| thread.join().unwrap())
-            .collect()
-    });
-    if source_grew.load(Ordering::Relaxed) {
-        return Err(WorkerError::UnsupportedConfig);
-    }
-    if too_large.load(Ordering::Relaxed) {
-        return Err(WorkerError::OutputTooLarge);
-    }
-    let mut results = results;
-    results.sort_by_key(|(i, _)| *i);
-    let mut inline = Vec::new();
-    let mut errors = Vec::new();
-    for (_, result) in results {
-        match result {
-            Ok(outputs) => {
-                for (path, bytes) in outputs {
-                    add_inline_output(&mut inline, &path, &bytes)
-                        .map_err(|_| WorkerError::OutputTooLarge)?;
-                }
+    check_worker_root(input_root, &input_dir)?;
+    let result = (|| {
+        let linked_manifest = if let Some(path) = manifest_path.as_deref() {
+            validate_worker_inputs(&request.inputs, Some(path), &[], input_root)?
+        } else {
+            false
+        };
+        check_worker_root(input_root, &input_dir)?;
+        let mut large_manifest = false;
+        let manifest_content = if let Some(path) = manifest_path.as_deref() {
+            let file = open_worker_manifest(input_root, &input_dir, path, linked_manifest)
+                .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?;
+            let size = file
+                .metadata()
+                .map_err(|e| vec![format!("error: cannot inspect manifest {path}: {e}")])?
+                .len();
+            if size > MAX_MANIFEST_BYTES as u64 {
+                return Err(WorkerError::Failure(vec![format!(
+                    "error: manifest {path} exceeds 4 MiB validation limit"
+                )]));
             }
-            Err(WorkerError::Failure(e)) => errors.extend(e),
-            Err(other) => return Err(other),
+            let bytes = read_bounded_file(file, MAX_MANIFEST_BYTES)
+                .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?
+                .ok_or_else(|| {
+                    WorkerError::Failure(vec![format!(
+                        "error: manifest {path} exceeds 4 MiB validation limit"
+                    )])
+                })?;
+            large_manifest = bytes.len() > MAX_WARM_MANIFEST_BYTES;
+            Some(
+                String::from_utf8(bytes)
+                    .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?,
+            )
+        } else {
+            None
+        };
+        check_worker_root(input_root, &input_dir)?;
+        let entries = load_entries(
+            &options,
+            manifest_path,
+            positional,
+            Some(input_root),
+            manifest_content,
+        )?;
+        let linked_source = validate_worker_inputs(&request.inputs, None, &entries, input_root)?;
+        check_worker_root(input_root, &input_dir)?;
+        validate_worker_outputs(&options, &entries)?;
+        if let Some(entry) = entries.iter().find(|entry| is_declaration_file(&entry.src)) {
+            return Err(WorkerError::Failure(vec![format!(
+                "error: declaration file \"{}\" produces no outputs and cannot be a transpile entry",
+                entry.src
+            )]));
         }
-    }
-    if errors.is_empty() {
-        Ok(inline)
-    } else {
-        Err(WorkerError::Failure(errors))
-    }
+        if linked_manifest || linked_source {
+            return Err(WorkerError::UnsupportedConfig);
+        }
+        let large_sources = preflight_source_sizes(&entries, &input_dir)?;
+        check_worker_root(input_root, &input_dir)?;
+        if cpus > MAX_WORKER_CPUS
+            || frame_size > MAX_WARM_REQUEST_BYTES
+            || large_manifest
+            || large_sources
+        {
+            return Err(WorkerError::UnsupportedConfig);
+        }
+        let transform_options = build_transform_options(&options);
+        let next = AtomicUsize::new(0);
+        let buffered = AtomicUsize::new(0);
+        let too_large = AtomicBool::new(false);
+        let source_grew = AtomicBool::new(false);
+        let results: Vec<_> = thread::scope(|scope| {
+            let threads: Vec<_> = (0..cpus.min(entries.len()))
+                .map(|_| {
+                    let next = &next;
+                    let entries = &entries;
+                    let options = &options;
+                    let transform_options = &transform_options;
+                    let input_root = input_root;
+                    let input_dir = &input_dir;
+                    let buffered = &buffered;
+                    let too_large = &too_large;
+                    let source_grew = &source_grew;
+                    scope.spawn(move || {
+                        let mut worker = Worker {
+                            options,
+                            transform_options,
+                            input_root: Some(input_root),
+                            allocator: Allocator::default(),
+                        };
+                        let mut results = Vec::new();
+                        loop {
+                            if too_large.load(Ordering::Relaxed)
+                                || source_grew.load(Ordering::Relaxed)
+                            {
+                                return results;
+                            }
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(entry) = entries.get(i) else {
+                                return results;
+                            };
+                            let result =
+                                worker_inline_entry(&mut worker, entry, buffered, input_dir);
+                            if matches!(result, Err(WorkerError::OutputTooLarge)) {
+                                too_large.store(true, Ordering::Relaxed);
+                                return results;
+                            }
+                            if matches!(result, Err(WorkerError::UnsupportedConfig)) {
+                                source_grew.store(true, Ordering::Relaxed);
+                                return results;
+                            }
+                            results.push((i, result));
+                        }
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        if source_grew.load(Ordering::Relaxed) {
+            return Err(WorkerError::UnsupportedConfig);
+        }
+        if too_large.load(Ordering::Relaxed) {
+            return Err(WorkerError::OutputTooLarge);
+        }
+        let mut results = results;
+        results.sort_by_key(|(i, _)| *i);
+        let mut inline = Vec::new();
+        let mut errors = Vec::new();
+        for (_, result) in results {
+            match result {
+                Ok(outputs) => {
+                    for (path, bytes) in outputs {
+                        add_inline_output(&mut inline, &path, &bytes)
+                            .map_err(|_| WorkerError::OutputTooLarge)?;
+                    }
+                }
+                Err(WorkerError::Failure(e)) => errors.extend(e),
+                Err(other) => return Err(other),
+            }
+        }
+        if errors.is_empty() {
+            Ok(inline)
+        } else {
+            Err(WorkerError::Failure(errors))
+        }
+    })();
+    check_worker_root(input_root, &input_dir)?;
+    result
 }
 
 fn worker_inline_entry(
@@ -1356,11 +1412,7 @@ fn serve_worker(
             &mut response,
         );
         if let Err(WorkerError::Failure(errors)) = &result {
-            put_bytes(
-                2,
-                format!("{}\n", errors.join("\n")).as_bytes(),
-                &mut response,
-            );
+            put_bytes(2, bounded_failure_text(errors).as_bytes(), &mut response);
         }
         response.push(24); // WorkResponse.request_id
         put_varint(request_id as i64 as u64, &mut response);
@@ -1378,6 +1430,40 @@ fn serve_worker(
         output.flush().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn bounded_failure_text(errors: &[String]) -> String {
+    // Leave room for the WorkResponse fields (including a negative request_id).
+    const LIMIT: usize = MAX_INLINE_BYTES - 32;
+    const TRUNCATED: &str = "... [truncated]\n";
+    if errors.is_empty() {
+        return "\n".to_string();
+    }
+    let mut text = String::new();
+    for error in errors {
+        let remaining = LIMIT - text.len();
+        if error.len() + 1 <= remaining {
+            text.push_str(error);
+            text.push('\n');
+        } else {
+            if remaining < TRUNCATED.len() {
+                let mut end = LIMIT - TRUNCATED.len();
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            let available = remaining.saturating_sub(TRUNCATED.len());
+            let mut end = available.min(error.len());
+            while !error.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.push_str(&error[..end]);
+            text.push_str(TRUNCATED);
+            break;
+        }
+    }
+    text
 }
 
 // Both paths are relative to the same root, or both are absolute.
@@ -2015,7 +2101,7 @@ mod tests {
             js_out: Some("out/a.js".into()),
             dts_out: None,
         }];
-        assert!(!preflight_source_sizes(&entries, &dir.0).unwrap());
+        assert!(!preflight_source_sizes(&entries, &open_worker_root(&dir.0).unwrap()).unwrap());
         fs::OpenOptions::new()
             .write(true)
             .open(&source)
@@ -2069,7 +2155,7 @@ mod tests {
         assert!(many.iter().all(|entry| {
             fs::metadata(dir.0.join(&entry.src)).unwrap().len() < MAX_SOURCE_BYTES as u64
         }));
-        assert!(preflight_source_sizes(&many, &dir.0).unwrap());
+        assert!(preflight_source_sizes(&many, &open_worker_root(&dir.0).unwrap()).unwrap());
     }
 
     #[test]
@@ -2304,6 +2390,90 @@ mod tests {
                 Err(WorkerError::Failure(_))
             ));
         }
+    }
+
+    #[test]
+    fn worker_manifest_swap_after_validation_cannot_escape_pinned_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = worker_test_dir("manifest_swap");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("manifest.txt"), "a.ts\nout/a.js\n").unwrap();
+        fs::write(dir.0.join("outside.txt"), "secret.ts\nout/secret.js\n").unwrap();
+        let pinned = open_worker_root(&root).unwrap();
+        let inputs = HashSet::from(["manifest.txt".to_string()]);
+        assert!(!validate_worker_inputs(&inputs, Some("manifest.txt"), &[], &root).unwrap());
+
+        fs::rename(root.join("manifest.txt"), root.join("original.txt")).unwrap();
+        symlink("../outside.txt", root.join("manifest.txt")).unwrap();
+        assert!(open_worker_manifest(&root, &pinned, "manifest.txt", false).is_err());
+
+        // A manifest that was already a contained symlink still gets validated for
+        // fallback, but its target must be opened from the pinned root.
+        fs::write(root.join("target.txt"), "a.ts\nout/a.js\n").unwrap();
+        fs::remove_file(root.join("manifest.txt")).unwrap();
+        symlink("target.txt", root.join("manifest.txt")).unwrap();
+        assert!(validate_worker_inputs(&inputs, Some("manifest.txt"), &[], &root).unwrap());
+        fs::remove_file(root.join("manifest.txt")).unwrap();
+        symlink("../outside.txt", root.join("manifest.txt")).unwrap();
+        assert!(open_worker_manifest(&root, &pinned, "manifest.txt", true).is_err());
+    }
+
+    #[test]
+    fn worker_rejects_root_replacement_during_request() {
+        let dir = worker_test_dir("root_replacement");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.ts"), "export const original = 1;\n").unwrap();
+        let pinned = open_worker_root(&root).unwrap();
+        let entries = [Entry {
+            src: "a.ts".into(),
+            js_out: Some("out/a.js".into()),
+            dts_out: None,
+        }];
+        let inputs = HashSet::from(["a.ts".to_string()]);
+        check_worker_root(&root, &pinned).unwrap();
+        assert!(!validate_worker_inputs(&inputs, None, &entries, &root).unwrap());
+
+        fs::rename(&root, dir.0.join("original-private")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.ts"), "export const replacement = 1;\n").unwrap();
+        assert!(!preflight_source_sizes(&entries, &pinned).unwrap());
+        let mut contents = String::new();
+        open_worker_source(&pinned, "a.ts")
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "export const original = 1;\n");
+        assert!(check_worker_root(&root, &pinned).unwrap_err()[0].contains("changed"));
+    }
+
+    #[test]
+    fn worker_bounds_failure_frame_for_enormous_unknown_flag() {
+        let dir = worker_test_dir("failure_frame_budget");
+        let flag = format!("--{}", "\u{e9}".repeat(MAX_INLINE_BYTES));
+        let frame = request(-1, &["--emit-js", &flag], &[]);
+        let mut output = Vec::new();
+        serve_worker(&mut framed(&frame).as_slice(), &mut output, &dir.0).unwrap();
+        let mut bytes = output.as_slice();
+        let reply = read_frame(&mut bytes).unwrap().unwrap();
+        assert!(reply.len() <= MAX_INLINE_BYTES);
+        let fields = fields(&reply);
+        assert_failure(&fields, u64::MAX);
+        let text = std::str::from_utf8(&fields[1].1).unwrap();
+        assert!(text.starts_with("error: unknown flag"));
+        assert!(text.ends_with("... [truncated]\n"));
+        assert!(bytes.is_empty());
+
+        let nearly_full = "x".repeat(MAX_INLINE_BYTES - 34);
+        let text = bounded_failure_text(&[nearly_full, "second error".into()]);
+        assert!(text.len() <= MAX_INLINE_BYTES - 32);
+        assert!(text.ends_with("... [truncated]\n"));
+        assert_eq!(
+            bounded_failure_text(&["short error".into()]),
+            "short error\n"
+        );
     }
 
     #[test]
