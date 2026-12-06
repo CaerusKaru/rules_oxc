@@ -19,6 +19,12 @@ mkdir -p "$fixture/src" "$rules" "$builder" "$stage/file" "$results" \
 
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 trap 'printf "Session retained: %s\n" "$session" >&2' EXIT
+bazel_sha=$(shasum -a 256 "$bazel" | cut -d ' ' -f 1)
+printf '%s  %s\n' "$bazel_sha" "$bazel" >"$results/bazel.sha256"
+check_bazel() {
+  [[ $(shasum -a 256 "$bazel" | cut -d ' ' -f 1) == "$bazel_sha" ]] ||
+    die 'Patched Bazel binary changed during the benchmark.'
+}
 
 # Copy only inputs, never the original worktree or its Bazel output symlinks.
 cp "$origin/e2e/clone_private_perf/BUILD.bazel" "$origin/e2e/clone_private_perf/MODULE.bazel" "$fixture/"
@@ -45,6 +51,7 @@ fi
 cp "$session/links/build/bazel-bin/transpiler" "$stage/file/transpiler"
 chmod u+x "$stage/file/transpiler"
 shasum -a 256 "$stage/file/transpiler" >"$results/transpiler.sha256"
+check_bazel
 (cd "$fixture" && "$bazel" --version >"$results/bazel-version.txt") || die 'Patched Bazel is not runnable.'
 
 printf 'pair\tarm\twhole_bazel_seconds\n' >"$results/times.tsv"
@@ -83,6 +90,7 @@ wall() {
 analyze() {
   local arm=$1 phase=$2 text
   text="$results/$arm-$phase.aquery.txt"
+  check_bazel
   bazel_flags "$arm"
   if ! (cd "$fixture" && /usr/bin/time -p "$bazel" --ignore_all_rc_files --output_base="$(base "$arm")" \
     aquery 'mnemonic("OxcTranspile", //:bench)' --output=text "${flags[@]}" \
@@ -123,6 +131,7 @@ build() {
   [[ $arm == worker ]] && strategy=worker
   log="$results/$arm-$phase.log"
   profile="$results/$arm-$phase.profile.gz"
+  check_bazel
   bazel_flags "$arm"
   if ! (cd "$fixture" && /usr/bin/time -p "$bazel" --ignore_all_rc_files --output_base="$(base "$arm")" \
     build "$target" "${flags[@]}" --profile="$profile" >"$log" 2>&1); then
@@ -170,6 +179,7 @@ for round in 1 2 3; do
   done
   printf 'Pair %s passed: warm, one compiler action per arm, identical bytes.\n' "$round"
 done
+check_bazel
 stock_median=$(awk -F '\t' '$1 ~ /^edit[123]$/ && $2 == "stock" { print $3 }' "$results/times.tsv" | sort -n | sed -n '2p')
 worker_median=$(awk -F '\t' '$1 ~ /^edit[123]$/ && $2 == "worker" { print $3 }' "$results/times.tsv" | sort -n | sed -n '2p')
 printf 'Three-pair edited-source median: stock %ss, worker %ss (stock/worker %.2fx).\n' \

@@ -33,7 +33,8 @@ records cold first-analysis wall time (including Bazel startup), and
 `results/times.tsv` records whole-Bazel wall time for baseline and each warm
 edited build, including Bazel CLI startup/connection (output checking runs
 after timing).
-Logs, profiles, source-build hash and output snapshots are alongside them.
+Logs, profiles, both executable hashes and output snapshots are alongside them.
+The runner refuses to mix Bazel binaries if the supplied executable changes.
 Cold source-build/download time is excluded from the A/B timings.
 The runner also verifies that both resolved executables match the staged
 source-built binary byte-for-byte and prints the three-pair edited median.
